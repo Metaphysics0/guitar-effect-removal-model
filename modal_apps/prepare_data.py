@@ -2,9 +2,17 @@
 Data preparation for distortion recovery training.
 
 Steps:
-  1. download_egdb    — Download EGDB rendered dataset from Zenodo (paired distorted + DI)
+  1. download_egdb    — Download EGDB distorted wavs from Zenodo (wet tracks only)
   2. augment_goat     — Load GOAT DI from yourmt3-data volume, apply synthetic distortion
   3. create_splits    — Slice all pairs into 4-second clips, write train/val/test JSONL
+
+NOTE on EGDB pairing:
+  The Zenodo record (12674910) contains ONLY the wet/distorted EGDB tracks.
+  The dry/DI recordings are from the original EGDB dataset on Google Drive:
+    https://ss12f32v.github.io/Guitar-Transcription/
+  To use EGDB for training, manually upload the DI wavs to the volume at:
+    /data/egdb/clean/<track_number>.wav
+  If clean wavs are absent, create_splits falls back to GOAT-only training.
 
 Run individually:
     modal run modal_apps/prepare_data.py::download_egdb
@@ -24,7 +32,6 @@ from pathlib import Path
 import modal
 
 # ── Modal Volume ──────────────────────────────────────────────────────────────
-# Separate volume from yourmt3-data to keep training data isolated
 volume = modal.Volume.from_name("distortion-recovery-data", create_if_missing=True)
 VOLUME_PATH = "/data"
 
@@ -52,15 +59,9 @@ image = (
 app = modal.App("distortion-recovery-data-prep")
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-# EGDB Zenodo record — 240 tracks paired distorted + DI at 44.1kHz
-EGDB_ZENODO_URL = "https://zenodo.org/records/12674910/files/EGDB_rendered.zip?download=1"
-
-# Train/val/test split indices (paper's fixed split: 8/1/1)
-# EGDB has 240 tracks numbered 000–239
-EGDB_TOTAL = 240
-EGDB_VAL_TRACKS = list(range(192, 216))   # 24 tracks (10%)
-EGDB_TEST_TRACKS = list(range(216, 240))  # 24 tracks (10%)
-# train = everything else (192 tracks, 80%)
+# EGDB BIAS FX2 rendered dataset (wet/distorted only)
+# Structure inside zip: EGDB_BIAS_FX2_random/{train,valid,test}/<track_id>.wav
+EGDB_ZENODO_URL = "https://zenodo.org/records/12674910/files/EGDB_BIAS_FX2_random.zip?download=1"
 
 
 # ── Download EGDB ─────────────────────────────────────────────────────────────
@@ -73,29 +74,35 @@ EGDB_TEST_TRACKS = list(range(216, 240))  # 24 tracks (10%)
 )
 def download_egdb():
     """
-    Download EGDB rendered dataset from Zenodo and extract to volume.
+    Download EGDB rendered dataset from Zenodo.
 
-    Output structure on volume:
-        /data/egdb/
-            distorted/  ← distorted guitar wavs (44.1kHz, mono)
-            clean/      ← DI (direct input) wavs (44.1kHz, mono)
-            metadata.json
+    The zip contains ONLY the distorted (wet) tracks, pre-split:
+        EGDB_BIAS_FX2_random/train/<id>.wav  (192 tracks)
+        EGDB_BIAS_FX2_random/valid/<id>.wav  (24 tracks)
+        EGDB_BIAS_FX2_random/test/<id>.wav   (24 tracks)
+
+    Extracted to volume as:
+        /data/egdb/distorted/train/<id>.wav
+        /data/egdb/distorted/valid/<id>.wav
+        /data/egdb/distorted/test/<id>.wav
+
+    To enable EGDB in training, manually upload DI wavs to:
+        /data/egdb/clean/<id>.wav
+    (source: https://ss12f32v.github.io/Guitar-Transcription/)
     """
     import httpx
-    import soundfile as sf
 
     egdb_dir = Path(VOLUME_PATH) / "egdb"
-    distorted_dir = egdb_dir / "distorted"
-    clean_dir = egdb_dir / "clean"
+    distorted_base = egdb_dir / "distorted"
 
     if (egdb_dir / "metadata.json").exists():
         print("[EGDB] Already downloaded, skipping.")
         return
 
-    distorted_dir.mkdir(parents=True, exist_ok=True)
-    clean_dir.mkdir(parents=True, exist_ok=True)
+    for split in ("train", "valid", "test"):
+        (distorted_base / split).mkdir(parents=True, exist_ok=True)
 
-    print(f"[EGDB] Downloading from Zenodo...")
+    print(f"[EGDB] Downloading from Zenodo: {EGDB_ZENODO_URL}")
     with httpx.Client(timeout=3600.0, follow_redirects=True) as client:
         response = client.get(EGDB_ZENODO_URL)
         response.raise_for_status()
@@ -103,45 +110,43 @@ def download_egdb():
 
     print(f"[EGDB] Download complete ({len(zip_bytes) / 1e9:.2f} GB). Extracting...")
 
+    # Known split folder names in this zip
+    SPLIT_MAP = {"train": "train", "valid": "val", "test": "test"}
+
+    counts: dict[str, int] = {"train": 0, "valid": 0, "test": 0}
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-        names = zf.namelist()
-        print(f"[EGDB] Archive contains {len(names)} files")
+        wav_names = [n for n in zf.namelist() if n.endswith(".wav")]
+        print(f"[EGDB] {len(wav_names)} wav files in archive")
 
-        extracted = []
-        for name in names:
-            if not name.endswith(".wav"):
-                continue
-
-            # Expected naming: EGDB_rendered/distorted/XXXX.wav or .../clean/XXXX.wav
+        for name in wav_names:
             parts = Path(name).parts
             if len(parts) < 3:
                 continue
 
-            stem_type = parts[-2].lower()  # "distorted" or "clean" / "DI"
-            if stem_type in ("distorted",):
-                dest = distorted_dir / parts[-1]
-            elif stem_type in ("clean", "di", "direct_input"):
-                dest = clean_dir / parts[-1]
-            else:
+            # parts[-2] is the split folder: "train" / "valid" / "test"
+            folder = parts[-2].lower()
+            if folder not in SPLIT_MAP:
+                print(f"[EGDB] Unexpected folder: {folder} in {name}")
                 continue
 
-            data = zf.read(name)
-            dest.write_bytes(data)
-            extracted.append({"file": parts[-1], "type": stem_type})
+            filename = parts[-1]  # e.g. "16.wav"
+            dest = distorted_base / folder / filename
+            dest.write_bytes(zf.read(name))
+            counts[folder] += 1
 
-    # Write metadata
+    print(f"[EGDB] Extracted: train={counts['train']}, valid={counts['valid']}, test={counts['test']}")
+
     metadata = {
-        "total_tracks": len([e for e in extracted if e["type"] == "distorted"]),
-        "val_tracks": EGDB_VAL_TRACKS,
-        "test_tracks": EGDB_TEST_TRACKS,
-        "sample_rate": 44100,
+        "counts": counts,
+        "has_clean_di": False,  # updated manually when DI is uploaded
+        "note": "Clean DI required from https://ss12f32v.github.io/Guitar-Transcription/",
         "zenodo_url": EGDB_ZENODO_URL,
     }
     (egdb_dir / "metadata.json").write_text(json.dumps(metadata, indent=2))
 
-    print(f"[EGDB] Extracted {len(extracted)} files")
     volume.commit()
-    print("[EGDB] Volume committed.")
+    print("[EGDB] Done. Distorted tracks saved.")
+    print("[EGDB] To use EGDB for training, upload DI wavs to /data/egdb/clean/<id>.wav")
 
 
 # ── GOAT Augmentation ─────────────────────────────────────────────────────────
@@ -172,33 +177,25 @@ def augment_goat():
     from pedalboard import Pedalboard, Distortion, Clipping
     from tqdm import tqdm
 
-    goat_dir = Path(YOURMT3_PATH) / "GOAT"
     output_distorted = Path(VOLUME_PATH) / "goat_augmented" / "distorted"
     output_clean = Path(VOLUME_PATH) / "goat_augmented" / "clean"
     output_distorted.mkdir(parents=True, exist_ok=True)
     output_clean.mkdir(parents=True, exist_ok=True)
 
-    # Find all DI wav files in GOAT dataset
-    goat_wavs = list(goat_dir.rglob("*.wav"))
-    if not goat_wavs:
-        # Try common alternative paths
-        for candidate in [
-            Path(YOURMT3_PATH) / "data" / "GOAT",
-            Path(YOURMT3_PATH) / "goat",
-        ]:
-            goat_wavs = list(candidate.rglob("*.wav")) if candidate.exists() else []
-            if goat_wavs:
-                break
+    # GOAT DI files are at yourmt3-data/audio/item_NNN_di.wav
+    audio_dir = Path(YOURMT3_PATH) / "audio"
+    goat_wavs = sorted(audio_dir.glob("*_di.wav")) if audio_dir.exists() else []
 
     if not goat_wavs:
-        print("[GOAT] No GOAT wav files found. Listing yourmt3-data structure:")
-        for p in Path(YOURMT3_PATH).iterdir():
-            print(f"  {p}")
+        print("[GOAT] No DI wav files found at yourmt3-data/audio/*_di.wav")
+        print("[GOAT] Top-level dirs in yourmt3-data:")
+        for p in sorted(Path(YOURMT3_PATH).iterdir()):
+            print(f"  {p.name}/")
         return
 
-    print(f"[GOAT] Found {len(goat_wavs)} GOAT wav files")
+    print(f"[GOAT] Found {len(goat_wavs)} DI files in {audio_dir}")
 
-    N_AUGMENTS = 3  # augmentations per file (3× dataset)
+    N_AUGMENTS = 3  # 3 augmentations per file → 3× the dataset
     rng = random.Random(42)
 
     processed = 0
@@ -210,32 +207,19 @@ def augment_goat():
             continue
 
         for aug_idx in range(N_AUGMENTS):
-            # Random distortion parameters
             drive_db = rng.uniform(20, 50)
             threshold_db = rng.uniform(-50, -20)
 
-            # Apply distortion chain
             board = Pedalboard([
                 Distortion(drive_db=drive_db),
                 Clipping(threshold_db=threshold_db),
             ])
             distorted = board(audio, sr)
 
-            stem = wav_path.stem
-            out_name = f"{stem}_aug{aug_idx:02d}.wav"
+            out_name = f"{wav_path.stem}_aug{aug_idx:02d}.wav"
 
-            sf.write(
-                str(output_distorted / out_name),
-                distorted,
-                samplerate=44100,
-                subtype="PCM_16",
-            )
-            sf.write(
-                str(output_clean / out_name),
-                audio,
-                samplerate=44100,
-                subtype="PCM_16",
-            )
+            sf.write(str(output_distorted / out_name), distorted, samplerate=44100, subtype="PCM_16")
+            sf.write(str(output_clean / out_name), audio, samplerate=44100, subtype="PCM_16")
             processed += 1
 
     print(f"[GOAT] Created {processed} augmented pairs")
@@ -253,8 +237,13 @@ def augment_goat():
 )
 def create_splits():
     """
-    Slice all paired (distorted, clean) wavs into 4-second clips.
+    Slice all available paired (distorted, clean) wavs into 4-second clips.
     Write train.jsonl / val.jsonl / test.jsonl to /data/splits/.
+
+    Data sources used (whichever are available):
+      - GOAT augmented: always used for train (primary training set)
+      - EGDB: used for train/val/test only if /data/egdb/clean/ exists
+              (requires manually uploading DI wavs — see download_egdb docstring)
 
     Each JSONL line:
         {"distorted": "/data/clips/distorted/xxx.wav",
@@ -263,7 +252,6 @@ def create_splits():
     """
     import librosa
     import soundfile as sf
-    import numpy as np
     from tqdm import tqdm
     from src.mel_denoiser.audio_utils import CLIP_SAMPLES, SAMPLE_RATE
 
@@ -278,7 +266,6 @@ def create_splits():
     all_pairs: list[dict] = []
 
     def slice_pair(distorted_path: Path, clean_path: Path, prefix: str, split: str):
-        """Load both wavs, slice into CLIP_SAMPLES chunks, save, add to all_pairs."""
         try:
             dist_audio, _ = librosa.load(str(distorted_path), sr=SAMPLE_RATE, mono=True)
             clean_audio, _ = librosa.load(str(clean_path), sr=SAMPLE_RATE, mono=True)
@@ -286,73 +273,70 @@ def create_splits():
             print(f"[SPLIT] Skipping {prefix}: {e}")
             return
 
-        # Align lengths
         min_len = min(len(dist_audio), len(clean_audio))
-        dist_audio = dist_audio[:min_len]
-        clean_audio = clean_audio[:min_len]
-
         n_clips = min_len // CLIP_SAMPLES
         for i in range(n_clips):
             start = i * CLIP_SAMPLES
-            end = start + CLIP_SAMPLES
-
-            d_clip = dist_audio[start:end]
-            c_clip = clean_audio[start:end]
-
             clip_name = f"{prefix}_clip{i:04d}.wav"
             d_out = clips_distorted / clip_name
             c_out = clips_clean / clip_name
+            sf.write(str(d_out), dist_audio[start:start + CLIP_SAMPLES], samplerate=SAMPLE_RATE, subtype="PCM_16")
+            sf.write(str(c_out), clean_audio[start:start + CLIP_SAMPLES], samplerate=SAMPLE_RATE, subtype="PCM_16")
+            all_pairs.append({"distorted": str(d_out), "clean": str(c_out), "split": split})
 
-            sf.write(str(d_out), d_clip, samplerate=SAMPLE_RATE, subtype="PCM_16")
-            sf.write(str(c_out), c_clip, samplerate=SAMPLE_RATE, subtype="PCM_16")
+    # --- EGDB (train/val/test) — only if clean DI is present ---
+    egdb_clean_dir = Path(VOLUME_PATH) / "egdb" / "clean"
+    egdb_distorted_base = Path(VOLUME_PATH) / "egdb" / "distorted"
+    EGDB_SPLIT_MAP = {"train": "train", "valid": "val", "test": "test"}
 
-            all_pairs.append({
-                "distorted": str(d_out),
-                "clean": str(c_out),
-                "split": split,
-            })
-
-    # --- EGDB pairs ---
-    egdb_distorted = Path(VOLUME_PATH) / "egdb" / "distorted"
-    egdb_clean = Path(VOLUME_PATH) / "egdb" / "clean"
-
-    if egdb_distorted.exists():
-        distorted_wavs = sorted(egdb_distorted.glob("*.wav"))
-        for idx, d_wav in enumerate(tqdm(distorted_wavs, desc="EGDB")):
-            c_wav = egdb_clean / d_wav.name
-            if not c_wav.exists():
-                print(f"[SPLIT] No clean counterpart for {d_wav.name}, skipping")
+    if egdb_clean_dir.exists() and any(egdb_clean_dir.glob("*.wav")):
+        print("[SPLIT] EGDB clean DI found — including EGDB pairs")
+        for folder, split_name in EGDB_SPLIT_MAP.items():
+            dist_dir = egdb_distorted_base / folder
+            if not dist_dir.exists():
                 continue
-
-            if idx in EGDB_TEST_TRACKS:
-                split = "test"
-            elif idx in EGDB_VAL_TRACKS:
-                split = "val"
-            else:
-                split = "train"
-
-            slice_pair(d_wav, c_wav, prefix=f"egdb_{idx:03d}", split=split)
+            for d_wav in tqdm(sorted(dist_dir.glob("*.wav")), desc=f"EGDB/{folder}"):
+                c_wav = egdb_clean_dir / d_wav.name
+                if not c_wav.exists():
+                    continue
+                slice_pair(d_wav, c_wav, prefix=f"egdb_{folder}_{d_wav.stem}", split=split_name)
     else:
-        print("[SPLIT] EGDB not found — run download_egdb first")
+        print("[SPLIT] EGDB clean DI not found — using GOAT-only training")
+        print("[SPLIT] To add EGDB: upload DI wavs to /data/egdb/clean/<id>.wav")
 
-    # --- GOAT augmented pairs ---
+    # --- GOAT augmented (always train) ---
     goat_distorted = Path(VOLUME_PATH) / "goat_augmented" / "distorted"
     goat_clean = Path(VOLUME_PATH) / "goat_augmented" / "clean"
 
-    if goat_distorted.exists():
+    if goat_distorted.exists() and any(goat_distorted.glob("*.wav")):
         goat_wavs = sorted(goat_distorted.glob("*.wav"))
         for d_wav in tqdm(goat_wavs, desc="GOAT"):
             c_wav = goat_clean / d_wav.name
-            if not c_wav.exists():
-                continue
-            slice_pair(d_wav, c_wav, prefix=f"goat_{d_wav.stem}", split="train")
+            if c_wav.exists():
+                slice_pair(d_wav, c_wav, prefix=f"goat_{d_wav.stem}", split="train")
     else:
         print("[SPLIT] GOAT augmented not found — run augment_goat first")
 
-    # Write JSONL splits
+    if not all_pairs:
+        print("[SPLIT] ERROR: No pairs found. Run augment_goat (and optionally provide EGDB DI).")
+        return
+
+    # Write JSONL splits — if no explicit val/test from EGDB, carve 5% from train
     splits: dict[str, list] = {"train": [], "val": [], "test": []}
     for pair in all_pairs:
         splits[pair["split"]].append(pair)
+
+    if not splits["val"] or not splits["test"]:
+        print("[SPLIT] No EGDB val/test — carving 5% of train for val, 5% for test")
+        rng = random.Random(42)
+        all_train = splits["train"]
+        rng.shuffle(all_train)
+        n = len(all_train)
+        n_val = max(1, n // 20)
+        n_test = max(1, n // 20)
+        splits["val"] = all_train[:n_val]
+        splits["test"] = all_train[n_val:n_val + n_test]
+        splits["train"] = all_train[n_val + n_test:]
 
     for split_name, pairs in splits.items():
         out_path = splits_dir / f"{split_name}.jsonl"
