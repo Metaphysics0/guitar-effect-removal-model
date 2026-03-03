@@ -42,9 +42,8 @@ image = (
         "httpx>=0.27",
     )
     .run_commands(
-        # Clone HiFi-GAN into /hifi-gan
-        "git clone https://github.com/vtuber-plan/hifi-gan /hifi-gan",
-        "pip install -e /hifi-gan",
+        # Clone HiFi-GAN into /hifi-gan (not pip-installed — imported via sys.path)
+        "git clone https://github.com/jik876/hifi-gan /hifi-gan",
     )
     .add_local_python_source("src")
 )
@@ -361,7 +360,7 @@ def run_hifigan_training(resume: bool, max_steps: int):
     image=image,
     gpu="A10G",
     volumes={VOLUME_PATH: volume},
-    timeout=25 * 3600,  # 25 hours
+    timeout=86400,  # 24 hours (Modal maximum)
 )
 def train(resume: bool = True):
     """Fine-tune HiFi-GAN for 50K steps on A10G."""
