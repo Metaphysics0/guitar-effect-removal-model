@@ -40,10 +40,22 @@ image = (
         "librosa>=0.10",
         "soundfile>=0.12",
         "numpy>=1.26",
+        "matplotlib",
     )
     .run_commands(
-        "git clone https://github.com/vtuber-plan/hifi-gan /hifi-gan",
-        "pip install -e /hifi-gan",
+        "git clone https://github.com/jik876/hifi-gan /hifi-gan",
+        # Patch hardcoded 80-mel input to use h.num_mels
+        "sed -i 's/Conv1d(80,/Conv1d(h.num_mels,/' /hifi-gan/models.py",
+        # Patch librosa.filters.mel to use kwargs (positional args removed in librosa >= 0.9)
+        "sed -i 's/librosa_mel_fn(sampling_rate, n_fft, num_mels, fmin, fmax)/librosa_mel_fn(sr=sampling_rate, n_fft=n_fft, n_mels=num_mels, fmin=fmin, fmax=fmax)/' /hifi-gan/meldataset.py",
+        # Patch torch.stft: add return_complex=True and fix magnitude for complex output
+        (
+            "python3 -c \""
+            "code = open('/hifi-gan/meldataset.py').read();"
+            "code = code.replace('onesided=True)', 'onesided=True, return_complex=True)');"
+            "code = code.replace('torch.sqrt(spec.pow(2).sum(-1)+(1e-9))', 'torch.abs(spec) + 1e-9');"
+            "open('/hifi-gan/meldataset.py', 'w').write(code)\""
+        ),
     )
     .add_local_python_source("src")
 )
@@ -126,9 +138,9 @@ class DistortionRecoveryModel:
             "resblock": "1",
             "resblock_kernel_sizes": [3, 7, 11],
             "resblock_dilation_sizes": [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
-            "upsample_rates": [8, 8, 2, 2],
+            "upsample_rates": [8, 8, 4, 2],       # product=512 == HOP_LENGTH
             "upsample_initial_channel": 512,
-            "upsample_kernel_sizes": [16, 16, 4, 4],
+            "upsample_kernel_sizes": [16, 16, 8, 4],  # 2× each upsample rate
             "num_mels": N_MELS,
             "sampling_rate": SAMPLE_RATE,
             "n_fft": N_FFT,

@@ -3,3 +3,5 @@ __pycache__
 docs_private/
 .pytest_cache
 .claude
+
+test-songs/
