@@ -47,6 +47,16 @@ image = (
         "git clone https://github.com/jik876/hifi-gan /hifi-gan",
         # Patch hardcoded 80-mel input to use h.num_mels so we can use 128 mels
         "sed -i 's/Conv1d(80,/Conv1d(h.num_mels,/' /hifi-gan/models.py",
+        # Patch librosa.filters.mel call to use kwargs (positional args removed in librosa >= 0.9)
+        "sed -i 's/librosa_mel_fn(sampling_rate, n_fft, num_mels, fmin, fmax)/librosa_mel_fn(sr=sampling_rate, n_fft=n_fft, n_mels=num_mels, fmin=fmin, fmax=fmax)/' /hifi-gan/meldataset.py",
+        # Patch torch.stft: add return_complex=True and fix magnitude for complex output (PyTorch >= 1.8)
+        (
+            "python3 -c \""
+            "code = open('/hifi-gan/meldataset.py').read();"
+            "code = code.replace('onesided=True)', 'onesided=True, return_complex=True)');"
+            "code = code.replace('torch.sqrt(spec.pow(2).sum(-1)+(1e-9))', 'torch.abs(spec) + 1e-9');"
+            "open('/hifi-gan/meldataset.py', 'w').write(code)\""
+        ),
     )
     .add_local_python_source("src")
 )
@@ -68,28 +78,9 @@ CHECKPOINT_EVERY = 2000
 
 
 def download_pretrained_checkpoint(dest_dir: Path):
-    """Download pretrained HiFi-GAN V1 checkpoint if not already cached."""
-    import io
-    import zipfile
-    import httpx
-
-    ckpt_dir = dest_dir / "pretrained_v1"
-    if ckpt_dir.exists() and list(ckpt_dir.glob("*.pt")):
-        print("[HIFIGAN] Pretrained checkpoint already downloaded")
-        return ckpt_dir
-
-    print("[HIFIGAN] Downloading pretrained V1 checkpoint...")
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-
-    with httpx.Client(timeout=300.0, follow_redirects=True) as client:
-        resp = client.get(HIFIGAN_V1_URL)
-        resp.raise_for_status()
-
-    with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
-        zf.extractall(str(ckpt_dir))
-
-    print(f"[HIFIGAN] Checkpoint extracted to {ckpt_dir}")
-    return ckpt_dir
+    """No-op: pretrained LJSpeech weights (80 mels, 22050 Hz) are incompatible
+    with our config (128 mels, 44100 Hz). Training from scratch."""
+    return dest_dir / "pretrained_v1"  # empty dir → falls through to scratch
 
 
 class MelDatasetForVocoder:
@@ -157,16 +148,38 @@ def run_hifigan_training(resume: bool, max_steps: int):
     try:
         from models import Generator, MultiPeriodDiscriminator, MultiScaleDiscriminator
         from meldataset import mel_spectrogram
-        from loss import (
-            feature_loss,
-            generator_loss,
-            discriminator_loss,
-        )
-        from utils import load_checkpoint, save_checkpoint
     except ImportError as e:
         print(f"[HIFIGAN] Failed to import hifi-gan: {e}")
-        print("[HIFIGAN] Make sure the image was built with vtuber-plan/hifi-gan cloned")
+        print("[HIFIGAN] Make sure the image was built with jik876/hifi-gan cloned")
         raise
+
+    # Loss functions (from jik876/hifi-gan train.py — not in a separate loss.py)
+    def feature_loss(fmap_r, fmap_g):
+        loss = 0
+        for dr, dg in zip(fmap_r, fmap_g):
+            for rl, gl in zip(dr, dg):
+                loss += torch.mean(torch.abs(rl - gl))
+        return loss * 2
+
+    def discriminator_loss(disc_real_outputs, disc_generated_outputs):
+        loss = 0
+        r_losses, g_losses = [], []
+        for dr, dg in zip(disc_real_outputs, disc_generated_outputs):
+            r_loss = torch.mean((1 - dr) ** 2)
+            g_loss = torch.mean(dg ** 2)
+            loss += r_loss + g_loss
+            r_losses.append(r_loss.item())
+            g_losses.append(g_loss.item())
+        return loss, r_losses, g_losses
+
+    def generator_loss(disc_outputs):
+        loss = 0
+        gen_losses = []
+        for dg in disc_outputs:
+            l = torch.mean((1 - dg) ** 2)
+            gen_losses.append(l)
+            loss += l
+        return loss, gen_losses
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[HIFIGAN] Device: {device}")
@@ -183,9 +196,9 @@ def run_hifigan_training(resume: bool, max_steps: int):
         "resblock": "1",
         "resblock_kernel_sizes": [3, 7, 11],
         "resblock_dilation_sizes": [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
-        "upsample_rates": [8, 8, 2, 2],
+        "upsample_rates": [8, 8, 4, 2],       # product=512 == HOP_LENGTH
         "upsample_initial_channel": 512,
-        "upsample_kernel_sizes": [16, 16, 4, 4],
+        "upsample_kernel_sizes": [16, 16, 8, 4],  # 2× each upsample rate
         "num_mels": N_MELS,
         "sampling_rate": SAMPLE_RATE,
         "n_fft": N_FFT,
@@ -265,8 +278,8 @@ def run_hifigan_training(resume: bool, max_steps: int):
             start_step = g_state.get("step", 0)
             print(f"[HIFIGAN] Resumed at step {start_step}")
 
-    scaler_g = torch.cuda.amp.GradScaler()
-    scaler_d = torch.cuda.amp.GradScaler()
+    scaler_g = torch.amp.GradScaler("cuda")
+    scaler_d = torch.amp.GradScaler("cuda")
 
     step = start_step
     while step < max_steps:
@@ -282,8 +295,9 @@ def run_hifigan_training(resume: bool, max_steps: int):
             audio = audio.to(device)
 
             # Train discriminators
-            with torch.cuda.amp.autocast():
+            with torch.amp.autocast("cuda"):
                 fake_audio = generator(mel)
+                fake_audio = fake_audio[..., :audio.shape[-1]]  # trim to real audio length
                 y_df_r, y_df_g, _, _ = mpd(audio, fake_audio.detach())
                 loss_disc_f, _, _ = discriminator_loss(y_df_r, y_df_g)
                 y_ds_r, y_ds_g, _, _ = msd(audio, fake_audio.detach())
@@ -296,14 +310,16 @@ def run_hifigan_training(resume: bool, max_steps: int):
             scaler_d.update()
 
             # Train generator
-            with torch.cuda.amp.autocast():
+            with torch.amp.autocast("cuda"):
                 fake_audio = generator(mel)
+                fake_audio = fake_audio[..., :audio.shape[-1]]  # trim to real audio length
                 # Mel loss: L1 on mel spectrogram
                 fake_mel = mel_spectrogram(
                     fake_audio.squeeze(1), h.n_fft, h.num_mels,
                     h.sampling_rate, h.hop_size, h.win_size, h.fmin, h.fmax_for_loss,
                 )
-                loss_mel = torch.nn.functional.l1_loss(mel, fake_mel) * 45
+                t = min(mel.shape[-1], fake_mel.shape[-1])
+                loss_mel = torch.nn.functional.l1_loss(mel[..., :t], fake_mel[..., :t]) * 45
                 # Adversarial + feature matching losses
                 y_df_r, y_df_g, fmap_f_r, fmap_f_g = mpd(audio, fake_audio)
                 y_ds_r, y_ds_g, fmap_s_r, fmap_s_g = msd(audio, fake_audio)
@@ -397,9 +413,9 @@ def smoke_test():
         "resblock": "1",
         "resblock_kernel_sizes": [3, 7, 11],
         "resblock_dilation_sizes": [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
-        "upsample_rates": [8, 8, 2, 2],
+        "upsample_rates": [8, 8, 4, 2],       # product=512 == HOP_LENGTH
         "upsample_initial_channel": 512,
-        "upsample_kernel_sizes": [16, 16, 4, 4],
+        "upsample_kernel_sizes": [16, 16, 8, 4],  # 2× each upsample rate
         "num_mels": N_MELS,
     })()
 
