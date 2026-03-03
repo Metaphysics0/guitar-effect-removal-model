@@ -3,7 +3,8 @@
     "allow": [
       "WebFetch(domain:arxiv.org)",
       "WebSearch",
-      "WebFetch(domain:y10ab1.github.io)"
+      "WebFetch(domain:y10ab1.github.io)",
+      "WebFetch(domain:raw.githubusercontent.com)"
     ]
   }
 }

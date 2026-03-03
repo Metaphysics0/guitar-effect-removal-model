@@ -163,13 +163,13 @@ class TestAudioUtils:
         assert mel.shape[0] == N_MELS
 
     def test_compute_mel_output_range(self):
-        """log-Mel values should be finite and bounded below (log10(1e-5) ≈ -5)."""
+        """log-Mel values should be finite and bounded below (ln(1e-5) ≈ -11.51)."""
         from src.mel_denoiser.audio_utils import compute_mel, CLIP_SAMPLES
 
         waveform = torch.randn(CLIP_SAMPLES)
         mel = compute_mel(waveform)
         assert torch.isfinite(mel).all(), "Mel contains non-finite values"
-        assert mel.min() >= math.log10(1e-5) - 0.01, "Mel values below expected floor"
+        assert mel.min() >= math.log(1e-5) - 0.01, "Mel values below expected floor"
 
     def test_clip_frames_constant(self):
         """CLIP_FRAMES should be consistent with CLIP_SAMPLES and HOP_LENGTH."""

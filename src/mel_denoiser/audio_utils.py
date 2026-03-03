@@ -15,7 +15,7 @@ N_FFT = 2048
 HOP_LENGTH = 512
 N_MELS = 128
 F_MIN = 0.0
-F_MAX = 8000.0
+F_MAX = 22050.0  # Nyquist — matches BigVGAN-v2 44kHz/128mel/512hop config
 CLIP_SECONDS = 4.0
 CLIP_SAMPLES = int(CLIP_SECONDS * SAMPLE_RATE)  # 176400
 
@@ -47,7 +47,7 @@ def compute_mel(
 
     Returns:
         log_mel: Shape (n_mels, T_frames), float32.
-                 log10(max(mel, 1e-5)) — same as HiFi-GAN convention.
+                 ln(max(mel, 1e-5)) — natural log, matches BigVGAN-v2 convention.
     """
     if waveform.dim() == 1:
         waveform = waveform.unsqueeze(0)
@@ -73,7 +73,7 @@ def compute_mel(
 
     mel = mel_transform(waveform)  # (1, n_mels, T_frames)
     mel = mel.squeeze(0)           # (n_mels, T_frames)
-    log_mel = torch.log10(torch.clamp(mel, min=1e-5))
+    log_mel = torch.log(torch.clamp(mel, min=1e-5))
     return log_mel
 
 

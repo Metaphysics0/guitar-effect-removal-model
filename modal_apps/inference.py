@@ -3,7 +3,7 @@ Deployed inference endpoint: DistortionRecoveryModel.
 
 Converts distorted guitar audio → pseudo-DI (clean) audio using:
   Stage 1: MelDenoiser transformer (distorted mel → clean mel)
-  Stage 2: HiFi-GAN vocoder (clean mel → waveform)
+  Stage 2: BigVGAN-v2 vocoder (clean mel → waveform, pre-trained NVIDIA weights)
 
 Called from fretwise-inference orchestrator as an optional preprocessing step.
 
@@ -21,7 +21,6 @@ Usage from orchestrator (after deploy):
 """
 
 import io
-import sys
 from pathlib import Path
 
 import modal
@@ -33,29 +32,14 @@ VOLUME_PATH = "/data"
 # ── Image ─────────────────────────────────────────────────────────────────────
 image = (
     modal.Image.debian_slim(python_version="3.11")
-    .apt_install("ffmpeg", "libsndfile1", "git")
+    .apt_install("ffmpeg", "libsndfile1")
     .pip_install(
         "torch>=2.2",
         "torchaudio>=2.2",
         "librosa>=0.10",
         "soundfile>=0.12",
         "numpy>=1.26",
-        "matplotlib",
-    )
-    .run_commands(
-        "git clone https://github.com/jik876/hifi-gan /hifi-gan",
-        # Patch hardcoded 80-mel input to use h.num_mels
-        "sed -i 's/Conv1d(80,/Conv1d(h.num_mels,/' /hifi-gan/models.py",
-        # Patch librosa.filters.mel to use kwargs (positional args removed in librosa >= 0.9)
-        "sed -i 's/librosa_mel_fn(sampling_rate, n_fft, num_mels, fmin, fmax)/librosa_mel_fn(sr=sampling_rate, n_fft=n_fft, n_mels=num_mels, fmin=fmin, fmax=fmax)/' /hifi-gan/meldataset.py",
-        # Patch torch.stft: add return_complex=True and fix magnitude for complex output
-        (
-            "python3 -c \""
-            "code = open('/hifi-gan/meldataset.py').read();"
-            "code = code.replace('onesided=True)', 'onesided=True, return_complex=True)');"
-            "code = code.replace('torch.sqrt(spec.pow(2).sum(-1)+(1e-9))', 'torch.abs(spec) + 1e-9');"
-            "open('/hifi-gan/meldataset.py', 'w').write(code)\""
-        ),
+        "bigvgan",
     )
     .add_local_python_source("src")
 )
@@ -86,7 +70,6 @@ class DistortionRecoveryModel:
     def load_models(self):
         """Load checkpoints on container startup (cached across calls)."""
         import torch
-        sys.path.insert(0, "/hifi-gan")
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         print(f"[DR] Device: {self.device}")
@@ -94,8 +77,8 @@ class DistortionRecoveryModel:
         # Load Stage 1: MelDenoiser
         self._load_mel_denoiser()
 
-        # Load Stage 2: HiFi-GAN
-        self._load_hifigan()
+        # Load Stage 2: BigVGAN-v2 pre-trained vocoder
+        self._load_bigvgan()
 
         print("[DR] Models loaded successfully")
 
@@ -128,47 +111,26 @@ class DistortionRecoveryModel:
         n_params = self.mel_denoiser.count_parameters()
         print(f"[DR] MelDenoiser loaded ({n_params:,} params)")
 
-    def _load_hifigan(self):
-        import torch
-        from models import Generator
+    def _load_bigvgan(self):
+        """
+        Load BigVGAN-v2 pre-trained vocoder (nvidia/bigvgan_v2_44khz_128mel_512hop).
 
-        from src.mel_denoiser.audio_utils import N_MELS, SAMPLE_RATE, N_FFT, HOP_LENGTH, F_MIN, F_MAX
+        Matches our mel config exactly:
+          sample_rate=44100, n_fft=2048, hop=512, n_mels=128, fmax=22050, ln compression
+        No training required — uses NVIDIA's publicly released weights.
+        """
+        import bigvgan
 
-        h = type("AttrDict", (), {
-            "resblock": "1",
-            "resblock_kernel_sizes": [3, 7, 11],
-            "resblock_dilation_sizes": [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
-            "upsample_rates": [8, 8, 4, 2],       # product=512 == HOP_LENGTH
-            "upsample_initial_channel": 512,
-            "upsample_kernel_sizes": [16, 16, 8, 4],  # 2× each upsample rate
-            "num_mels": N_MELS,
-            "sampling_rate": SAMPLE_RATE,
-            "n_fft": N_FFT,
-            "win_size": N_FFT,
-            "hop_size": HOP_LENGTH,
-            "fmin": F_MIN,
-            "fmax": F_MAX,
-        })()
+        self.bigvgan = bigvgan.BigVGAN.from_pretrained(
+            "nvidia/bigvgan_v2_44khz_128mel_512hop",
+            use_cuda_kernel=False,
+        )
+        self.bigvgan.remove_weight_norm()
+        self.bigvgan.eval()
+        self.bigvgan = self.bigvgan.to(self.device)
 
-        ckpt_dir = Path(VOLUME_PATH) / "checkpoints" / "hifigan"
-        gen_ckpts = sorted(ckpt_dir.glob("g_*.pt"))
-
-        if not gen_ckpts:
-            raise FileNotFoundError(
-                "No HiFi-GAN checkpoint found. "
-                "Run train_hifigan.py first."
-            )
-
-        latest_g = gen_ckpts[-1]
-        print(f"[DR] Loading HiFi-GAN from {latest_g.name}")
-        state = torch.load(latest_g, map_location=self.device)
-
-        self.hifigan = Generator(h).to(self.device)
-        self.hifigan.load_state_dict(state["generator"])
-        self.hifigan.eval()
-
-        n_params = sum(p.numel() for p in self.hifigan.parameters() if p.requires_grad)
-        print(f"[DR] HiFi-GAN loaded ({n_params:,} params)")
+        n_params = sum(p.numel() for p in self.bigvgan.parameters())
+        print(f"[DR] BigVGAN-v2 loaded ({n_params:,} params)")
 
     @modal.method()
     def recover(self, audio_bytes: bytes) -> bytes:
@@ -182,7 +144,7 @@ class DistortionRecoveryModel:
             WAV bytes of the recovered (pseudo-DI) audio at 44.1kHz mono.
         """
         import torch
-        import torchaudio
+        import librosa
         import soundfile as sf
         import numpy as np
 
@@ -194,18 +156,9 @@ class DistortionRecoveryModel:
             N_MELS,
         )
 
-        # Load audio
-        audio_buf = io.BytesIO(audio_bytes)
-        waveform, sr = torchaudio.load(audio_buf)
-
-        # Convert to mono, resample to 44.1kHz
-        if waveform.shape[0] > 1:
-            waveform = waveform.mean(dim=0, keepdim=True)
-        if sr != SAMPLE_RATE:
-            resampler = torchaudio.transforms.Resample(sr, SAMPLE_RATE)
-            waveform = resampler(waveform)
-
-        audio = waveform.squeeze(0)  # (T,)
+        # Load audio — librosa handles MP3/WAV/FLAC via ffmpeg, no torchcodec needed
+        audio_np, sr = librosa.load(io.BytesIO(audio_bytes), sr=SAMPLE_RATE, mono=True)
+        audio = torch.from_numpy(audio_np)  # (T,)
         total_samples = len(audio)
         print(f"[DR] Input: {total_samples / SAMPLE_RATE:.1f}s at {SAMPLE_RATE}Hz")
 
@@ -232,11 +185,11 @@ class DistortionRecoveryModel:
 
             with torch.no_grad():
                 clean_mel = self.mel_denoiser(mel)  # (1, CLIP_FRAMES, N_MELS)
-                # Stage 2: HiFi-GAN reconstruction
-                # HiFi-GAN expects (B, N_MELS, T_frames)
+                # Stage 2: BigVGAN-v2 reconstruction
+                # BigVGAN expects (B, N_MELS, T_frames) in natural log scale
                 clean_mel_t = clean_mel.squeeze(0).T.unsqueeze(0)  # (1, N_MELS, T_frames)
-                recovered = self.hifigan(clean_mel_t)  # (1, 1, T_audio)
-                recovered = recovered.squeeze().cpu()  # (T_audio,)
+                recovered = self.bigvgan(clean_mel_t)               # (1, 1, T_audio)
+                recovered = recovered.squeeze().cpu()               # (T_audio,)
 
             # Apply Hanning window and overlap-add
             recovered_len = min(len(recovered), CLIP_SAMPLES)
