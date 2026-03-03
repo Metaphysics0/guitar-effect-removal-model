@@ -40,10 +40,13 @@ image = (
         "numpy>=1.26",
         "tqdm>=4.66",
         "httpx>=0.27",
+        "matplotlib",
     )
     .run_commands(
         # Clone HiFi-GAN into /hifi-gan (not pip-installed — imported via sys.path)
         "git clone https://github.com/jik876/hifi-gan /hifi-gan",
+        # Patch hardcoded 80-mel input to use h.num_mels so we can use 128 mels
+        "sed -i 's/Conv1d(80,/Conv1d(h.num_mels,/' /hifi-gan/models.py",
     )
     .add_local_python_source("src")
 )
